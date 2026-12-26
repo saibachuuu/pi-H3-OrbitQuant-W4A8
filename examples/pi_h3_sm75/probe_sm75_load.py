@@ -103,7 +103,6 @@ def probe_ops(seq: int, log_fp) -> None:
     from orbitquant.kernels import triton_activation as act
     from orbitquant.kernels import triton_attention as attn
     from orbitquant.kernels import triton_int8_gemm as gemm
-    from orbitquant.kernels import triton_w4_decode as w4
     from orbitquant.rotations import get_rpbh_rotation
 
     device = torch.device("cuda", 0)
@@ -111,9 +110,9 @@ def probe_ops(seq: int, log_fp) -> None:
 
     # 1a. W4 decode of largest H3 group (ff_in: 28672 x 5376)
     packed = torch.randint(0, 256, (28672, 5376 // 2), device=device, dtype=torch.uint8)
-    cb = torch.linspace(-127.0, 127.0, 16, device=device, dtype=torch.float32)
+    cb = torch.linspace(-127, 127, 16, device=device).round().to(torch.int8)
     ws = torch.empty(28672 * 5376, device=device, dtype=torch.int8)
-    ms = timed_cuda(lambda: w4.decode_w4_to_int8_with_triton(packed, cb, out=ws.view(28672, 5376)))
+    ms = timed_cuda(lambda: act.decode_w4_to_int8_with_triton(packed, cb, 28672, 5376, out=ws))
     log(f"  [1a] decode_w4 (28672x5376): {ms:.2f} ms | {gpu_telemetry()}", log_fp)
     del packed, cb
 
