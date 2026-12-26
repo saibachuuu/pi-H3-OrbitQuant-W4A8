@@ -244,10 +244,14 @@ def probe_single_block(seqs: list[int], log_fp) -> None:
     ):
         lin = parent[int(attr)] if attr.isdigit() else getattr(parent, attr)
         oq = OrbitQuantLinear.empty_from_linear(lin, config=cfg, module_name=attr)
-        oq.packed_weight_indices = torch.randint(
-            0, 256, oq.packed_weight_indices.shape, dtype=torch.uint8
+        oq.packed_weight_indices = nn.Parameter(
+            torch.randint(0, 256, oq.packed_weight_indices.shape, dtype=torch.uint8),
+            requires_grad=False,
         )
-        oq.row_norms = torch.full(oq.row_norms.shape, 0.02, dtype=torch.float32)
+        oq.row_norms = nn.Parameter(
+            torch.full(oq.row_norms.shape, 0.02, dtype=torch.float32),
+            requires_grad=False,
+        )
         if attr.isdigit():
             parent[int(attr)] = oq
         else:
