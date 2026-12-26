@@ -24,9 +24,42 @@ import gc
 import json
 import os
 import sys
+import sysconfig
 import time
 import types
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SRC_DIR = _REPO_ROOT / "src"
+_DEPS_DIR = _REPO_ROOT / ".deps"
+if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+if _DEPS_DIR.is_dir() and str(_DEPS_DIR) not in sys.path:
+    sys.path.insert(0, str(_DEPS_DIR))
+if os.name == "nt" and _DEPS_DIR.is_dir():
+    _tcc = _DEPS_DIR / "triton" / "runtime" / "tcc" / "tcc.exe"
+    if _tcc.is_file() and not os.environ.get("CC"):
+        os.environ["CC"] = str(_tcc)
+    _py312_dev = _DEPS_DIR / "py312_dev"
+    if (_py312_dev / "include" / "patchlevel.h").is_file():
+        _orig_get_paths = sysconfig.get_paths
+
+        def _patched_get_paths(*args, **kwargs):
+            paths = dict(_orig_get_paths(*args, **kwargs))
+            paths["include"] = str(_py312_dev / "include")
+            paths["platinclude"] = str(_py312_dev / "include")
+            return paths
+
+        sysconfig.get_paths = _patched_get_paths
+        if (_py312_dev / "libs").is_dir():
+            try:
+                import triton.windows_utils as _twu
+
+                _twu.find_python = lambda: [str(_py312_dev / "libs")]
+            except Exception:
+                pass
+    if not os.environ.get("TRITON_CACHE_DIR"):
+        os.environ["TRITON_CACHE_DIR"] = str(_REPO_ROOT / ".triton_cache")
 
 import numpy as np
 import torch
@@ -180,19 +213,32 @@ def load_transformer_sm75(
     return model.eval()
 
 
-def load_audio_vae_sm75(audio_vae_path: Path, *, config_path: Path | None = None):
+def load_audio_vae_sm75(
+    audio_vae_path: Path,
+    *,
+    config_path: Path | None = None,
+    dtype: torch.dtype | None = None,
+):
     """Load MiniMax-H3 Audio VAE (either diffusers dir or single safetensors + config)."""
     from accelerate import init_empty_weights
     from diffusers.models import AutoencoderKLMiniMaxH3Audio
     from safetensors.torch import load_file
 
-    target_dtype = preferred_float_dtype(torch.device("cuda") if torch.cuda.is_available() else None)
+    target_dtype = (
+        dtype
+        if dtype is not None
+        else preferred_float_dtype(torch.device("cuda") if torch.cuda.is_available() else None)
+    )
     if audio_vae_path.is_dir():
         vae = AutoencoderKLMiniMaxH3Audio.from_pretrained(
             str(audio_vae_path), torch_dtype=target_dtype
         )
         return vae.eval()
 
+    if config_path is None:
+        default_cfg = Path(__file__).resolve().parent / "audio_vae_config.json"
+        if default_cfg.is_file():
+            config_path = default_cfg
     if config_path is None or not config_path.is_file():
         raise FileNotFoundError(
             "Single-file audio VAE safetensors requires --audio-vae-config pointing to config.json"
@@ -247,19 +293,19 @@ def write_mp4(path: Path, frames: np.ndarray, audio: np.ndarray, sample_rate: in
 
 @torch.inference_mode()
 def run_preencoded(args: argparse.Namespace) -> None:
-    """Fast path for 2080 Ti 22GB: resident W4A8 DiT with pre-encoded 4B Qwen3-VL condition."""
+    """Fast path for 2080 Ti 22GB: resident W4A8 DiT with pre-encoded Qwen3-VL condition."""
     from lakonlab.models.architectures import RGBColorEncoder
     from lakonlab.models.diffusions.schedulers import FlowEulerODEScheduler
     from lakonlab.pipelines.pipeline_minimax_h3 import (
+        MiniMaxH3AutoDenoiseStepMod,
         MiniMaxH3DWDBlocks,
         MiniMaxH3DWDDecodeStep,
-        MiniMaxH3FL2VACoreDenoiseStepMod,
     )
     from orbitquant.fused import release
     from safetensors.torch import load_file
 
     class PreEncodedDWDBlocks(MiniMaxH3DWDBlocks):
-        block_classes = [MiniMaxH3FL2VACoreDenoiseStepMod, MiniMaxH3DWDDecodeStep]
+        block_classes = [MiniMaxH3AutoDenoiseStepMod, MiniMaxH3DWDDecodeStep]
         block_names = ["denoise", "decode"]
 
     device = torch.device("cuda", args.gpu)
@@ -279,14 +325,16 @@ def run_preencoded(args: argparse.Namespace) -> None:
 
     print(
         f"[SM75] GPU={torch.cuda.get_device_name(device)} ({total_gib:.2f} GiB), "
-        f"cap={torch.cuda.get_device_capability(device)}, resident_dit={resident_dit}",
+        f"cap={torch.cuda.get_device_capability(device)}, resident_dit={resident_dit}, "
+        f"res={args.width}x{args.height}x{args.frames} ({args.width * args.height / 1e6:.2f} MP), "
+        f"steps={args.steps}",
         flush=True,
     )
 
     t_load0 = time.perf_counter()
     cond = load_file(str(args.condition), device="cpu")
-    prompt_embeds = cond["text"]
-    text_token_tags = cond["token_tags"]
+    prompt_embeds = cond["text"] if "text" in cond else cond["cond"]
+    text_token_tags = cond["token_tags"] if "token_tags" in cond else cond["minimax_token_tags"]
     guide_0 = cond.get("guide_0_video")
     guide_1 = cond.get("guide_1_video")
     cond_latents = []
@@ -298,20 +346,87 @@ def run_preencoded(args: argparse.Namespace) -> None:
         cond_latents.append(guide_1)
         anchors.append("last")
 
-    transformer_dir = args.bundle / f"transformer_{args.steps}step"
-    if args.ref:
-        transformer_dir = args.bundle / f"transformer_ref_{args.steps}step"
+    if args.transformer is not None:
+        transformer_dir = args.transformer
+    elif args.bundle is not None:
+        transformer_dir = args.bundle / (
+            f"transformer_ref_{args.steps}step" if args.ref else f"transformer_{args.steps}step"
+        )
+    else:
+        raise ValueError("Must specify either --transformer or --bundle")
+
+    audio_dtype = {
+        "fp32": torch.float32,
+        "fp16": torch.float16,
+        "auto": None,
+    }[args.audio_vae_dtype]
+
     transformer = load_transformer_sm75(
         transformer_dir,
         attention=args.attention,
         device="cpu",
         dwd_ffn_chunk=args.dwd_ffn_chunk,
     )
-    audio_vae = load_audio_vae_sm75(args.audio_vae, config_path=args.audio_vae_config)
+    audio_vae = load_audio_vae_sm75(
+        args.audio_vae, config_path=args.audio_vae_config, dtype=audio_dtype
+    )
+
+    # Instrument per-step DiT, DWD head, and Audio VAE decode timings cleanly.
+    timings: dict[str, list[float]] = {"dit_steps": [], "dwd": [], "audio": []}
+    orig_dit_forward = transformer.forward
+
+    def timed_dit_forward(*f_args, **f_kwargs):
+        torch.cuda.synchronize(device)
+        ts = time.perf_counter()
+        res = orig_dit_forward(*f_args, **f_kwargs)
+        torch.cuda.synchronize(device)
+        dt = time.perf_counter() - ts
+        timings["dit_steps"].append(dt)
+        print(
+            f"[SM75]   DiT step {len(timings['dit_steps'])}/{args.steps}: {dt:.3f}s",
+            flush=True,
+        )
+        return res
+
+    transformer.forward = timed_dit_forward
+
+    if hasattr(transformer, "forward_dwd_head"):
+        orig_dwd_forward = transformer.forward_dwd_head
+
+        def timed_dwd_forward(*f_args, **f_kwargs):
+            torch.cuda.synchronize(device)
+            ts = time.perf_counter()
+            res = orig_dwd_forward(*f_args, **f_kwargs)
+            torch.cuda.synchronize(device)
+            dt = time.perf_counter() - ts
+            timings["dwd"].append(dt)
+            print(f"[SM75]   DWD pixel refiner: {dt:.3f}s", flush=True)
+            return res
+
+        transformer.forward_dwd_head = timed_dwd_forward
+
+    orig_audio_decode = audio_vae.decode
+
+    def timed_audio_decode(*f_args, **f_kwargs):
+        torch.cuda.synchronize(device)
+        ts = time.perf_counter()
+        if f_args and isinstance(f_args[0], torch.Tensor):
+            f_args = (f_args[0].to(dtype=audio_vae.dtype),) + f_args[1:]
+        elif "z" in f_kwargs and isinstance(f_kwargs["z"], torch.Tensor):
+            f_kwargs["z"] = f_kwargs["z"].to(dtype=audio_vae.dtype)
+        res = orig_audio_decode(*f_args, **f_kwargs)
+        torch.cuda.synchronize(device)
+        dt = time.perf_counter() - ts
+        timings["audio"].append(dt)
+        print(f"[SM75]   Audio VAE decode: {dt:.3f}s", flush=True)
+        return res
+
+    audio_vae.decode = timed_audio_decode
 
     pipe = PreEncodedDWDBlocks().init_pipeline()
     pipe.update_components(
         transformer=transformer,
+        transformer_ref=transformer,
         audio_vae=audio_vae,
         scheduler=FlowEulerODEScheduler(
             num_train_timesteps=1, shift=VIDEO_SHIFT, max_raw_t=1.0, final_step_size_scale=0.5
@@ -346,51 +461,63 @@ def run_preencoded(args: argparse.Namespace) -> None:
     color = RGBColorEncoder(use_affine_norm=True, mean=COLOR_MEAN, std=COLOR_STD)
     print(f"[SM75] Loaded in {time.perf_counter() - t_load0:.2f}s", flush=True)
 
-    torch.cuda.reset_peak_memory_stats(device)
-    torch.cuda.synchronize(device)
-    t0 = time.perf_counter()
+    video = audio = sample_rate = None
+    for run_idx in range(1, args.repeat + 1):
+        timings["dit_steps"].clear()
+        timings["dwd"].clear()
+        timings["audio"].clear()
+        torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
 
-    pipe_kwargs = dict(
-        prompt_embeds=prompt_embeds,
-        text_token_tags=text_token_tags,
-        height=args.height,
-        width=args.width,
-        num_frames=args.frames,
-        num_inference_steps=args.steps,
-        generator=torch.Generator().manual_seed(args.seed),
-        output=["dwd_pixels", "audio", "sampling_rate"],
-    )
-    if cond_latents:
-        pipe_kwargs["condition_latents"] = cond_latents
-        pipe_kwargs["keyframe_anchors"] = tuple(anchors)
+        pipe_kwargs = dict(
+            prompt_embeds=prompt_embeds,
+            text_token_tags=text_token_tags,
+            height=args.height,
+            width=args.width,
+            num_frames=args.frames,
+            num_inference_steps=args.steps,
+            generator=torch.Generator().manual_seed(args.seed + run_idx - 1),
+            output=["dwd_pixels", "audio", "sampling_rate"],
+        )
+        if cond_latents:
+            pipe_kwargs["condition_latents"] = cond_latents
+            pipe_kwargs["keyframe_anchors"] = tuple(anchors)
 
-    ctx = (
-        offload.call(("pi-h3-sm75", args.steps, args.height, args.width, args.frames))
-        if offload is not None
-        else contextlib.nullcontext()
-    )
-    with ctx, sm75_sdpa_context(device):
-        out = pipe(**pipe_kwargs)
+        ctx = (
+            offload.call(("pi-h3-sm75", args.steps, args.height, args.width, args.frames))
+            if offload is not None
+            else contextlib.nullcontext()
+        )
+        with ctx, sm75_sdpa_context(device):
+            out = pipe(**pipe_kwargs)
 
-    pixels = out.pop("dwd_pixels")
-    color.to(pixels.device)
-    video = color.decode(pixels.float()).add_(1).mul_(0.5)[0]
-    video = video.permute(1, 2, 3, 0).clamp_(0, 1).mul_(255).round_().to(torch.uint8).cpu().numpy()
-    audio = out["audio"][0].float().cpu().numpy()
-    sample_rate = int(out["sampling_rate"])
+        pixels = out.pop("dwd_pixels")
+        color.to(pixels.device)
+        video = color.decode(pixels.float()).add_(1).mul_(0.5)[0]
+        video = video.permute(1, 2, 3, 0).clamp_(0, 1).mul_(255).round_().to(torch.uint8).cpu().numpy()
+        audio = out["audio"][0].float().cpu().numpy()
+        sample_rate = int(out["sampling_rate"])
 
-    torch.cuda.synchronize(device)
-    elapsed = time.perf_counter() - t0
-    peak_alloc = torch.cuda.max_memory_allocated(device) / (1024 * 1024)
-    peak_reserved = torch.cuda.max_memory_reserved(device) / (1024 * 1024)
-    print(
-        f"[SM75] Done in {elapsed:.2f}s | peak_alloc={peak_alloc:.0f} MiB | "
-        f"peak_reserved={peak_reserved:.0f} MiB | video={video.shape} | audio={audio.shape}",
-        flush=True,
-    )
+        torch.cuda.synchronize(device)
+        elapsed = time.perf_counter() - t0
+        dit_total = sum(timings["dit_steps"])
+        dwd_total = sum(timings["dwd"])
+        audio_total = sum(timings["audio"])
+        peak_alloc = torch.cuda.max_memory_allocated(device) / (1024 * 1024)
+        peak_reserved = torch.cuda.max_memory_reserved(device) / (1024 * 1024)
+        print(
+            f"[SM75] Run {run_idx}/{args.repeat} done in {elapsed:.2f}s | "
+            f"dit_sampling={dit_total:.2f}s ({dit_total / max(1, len(timings['dit_steps'])):.2f}s/step) | "
+            f"dwd={dwd_total:.2f}s | audio={audio_total:.2f}s | "
+            f"peak_alloc={peak_alloc:.0f} MiB | peak_reserved={peak_reserved:.0f} MiB | "
+            f"video={video.shape} | audio={audio.shape}",
+            flush=True,
+        )
 
-    write_mp4(args.out, video, audio, sample_rate)
-    print(f"[SM75] Saved MP4 -> {args.out}", flush=True)
+    if args.out is not None and video is not None:
+        write_mp4(args.out, video, audio, sample_rate)
+        print(f"[SM75] Saved MP4 -> {args.out}", flush=True)
 
     release(transformer)
     if offload is not None:
@@ -401,17 +528,25 @@ def run_preencoded(args: argparse.Namespace) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="pi-H3 OrbitQuant W4A8 runtime for RTX 2080 Ti (SM75)")
-    parser.add_argument("--bundle", type=Path, required=True, help="Path to pi-H3-OrbitQuant-W4A8 directory")
+    parser.add_argument("--bundle", type=Path, default=None, help="Path to pi-H3-OrbitQuant-W4A8 directory")
+    parser.add_argument("--transformer", type=Path, default=None, help="Direct path to transformer_*step directory")
     parser.add_argument("--condition", type=Path, required=True, help="Pre-encoded condition.safetensors")
     parser.add_argument("--audio-vae", type=Path, required=True, help="Audio VAE dir or safetensors file")
     parser.add_argument("--audio-vae-config", type=Path, default=None, help="Audio VAE config.json if single file")
-    parser.add_argument("--out", type=Path, required=True, help="Output MP4 path")
+    parser.add_argument(
+        "--audio-vae-dtype",
+        choices=("fp32", "fp16", "auto"),
+        default="fp32",
+        help="Audio VAE execution dtype (default: fp32)",
+    )
+    parser.add_argument("--out", type=Path, default=None, help="Optional output MP4 path")
     parser.add_argument("--steps", type=int, choices=(2, 4), default=2)
     parser.add_argument("--ref", action="store_true", help="Use transformer_ref_<steps>step (Ref2VA)")
     parser.add_argument("--width", type=int, default=832)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--frames", type=int, default=FRAMES)
     parser.add_argument("--seed", type=int, default=4106)
+    parser.add_argument("--repeat", type=int, default=1, help="Number of benchmark runs (e.g. 2 for warmup+steady)")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument(
         "--attention",
