@@ -148,11 +148,14 @@ def probe_ops(seq: int, log_fp) -> None:
     del ws
     torch.cuda.empty_cache()
 
-    # 1d. SM75 Attention: compare head chunks & backends safely (smallest chunk first!)
+    # 1d. SM75 Attention: compare head chunks safely (smallest chunk first!)
     q = torch.randn((1, seq, 56, 128), device=device, dtype=torch.float16)
     k = torch.randn((1, seq, 56, 128), device=device, dtype=torch.float16)
     v = torch.randn((1, seq, 56, 128), device=device, dtype=torch.float16)
-    for mode, hc in (("efficient", 7), ("efficient", 14), ("efficient", 28), ("efficient", 56), ("triton_fp16", 14)):
+    attn_cases = [("efficient", 7), ("efficient", 14), ("efficient", 28), ("efficient", 56)]
+    if os.environ.get("ORBITQUANT_PROBE_TRITON_FP16", "").strip() in {"1", "true", "yes"}:
+        attn_cases.append(("triton_fp16", 14))
+    for mode, hc in attn_cases:
         os.environ["ORBITQUANT_SM75_ATTN_HEAD_CHUNK"] = str(hc)
         log(f"  [1d] testing attn mode={mode} head_chunk={hc} seq={seq} ...", log_fp)
         ms = timed_cuda(lambda: attn.sm75_attention(q, k, v, mode=mode), warmup=1, iters=2)

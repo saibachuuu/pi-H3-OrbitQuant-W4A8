@@ -14,3 +14,7 @@ build/
 /.local-artifacts/
 .deps/
 .triton_cache/
+logs/
+outputs/
+*.mp4
+*.log

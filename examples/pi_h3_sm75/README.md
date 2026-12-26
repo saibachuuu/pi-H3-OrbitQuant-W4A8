@@ -46,5 +46,56 @@ python examples/pi_h3_sm75/h3video_runtime_sm75.py \
 | --- | --- | --- |
 | `ORBITQUANT_SM75_ATTN` | `efficient` | `efficient` (CUTLASS FP16 SDPA), `triton_fp16` (SM75 Triton FP16 FlashAttn), or `sdpa` |
 | `ORBITQUANT_SM75_GEMM_CHUNK` | `2048` | Row chunk for `torch._int_mm` (`int32` scratch = `chunk * N * 4B`) |
-| `ORBITQUANT_H3_FFN_CHUNK` | `0` | Optional DiT FFN row chunk (set `4096` for 10s / 768x1024 / multi-ref) |
+| `ORBITQUANT_H3_FFN_CHUNK` | `4096` (SM75) | DiT FFN row chunk (defaults to `4096` on SM75 to cap VRAM spikes) |
+| `ORBITQUANT_SM75_ATTN_HEAD_CHUNK` | `14` (`seq>=8192`) | Attention head chunk to shorten kernels & prevent Windows WDDM TDR |
 | `ORBITQUANT_FORCE_SM75` | `0` | Set `1` on SM80+ GPUs to exercise and test all SM75 dispatch paths |
+
+## Background HTTP API Server
+
+Start the resident background server (Windows PowerShell):
+
+```powershell
+# Start in background (logs -> logs/server.out.log & logs/server.err.log)
+.\examples\pi_h3_sm75\start_server.ps1 -BindHost 127.0.0.1 -Port 8195
+
+# Stop background server
+.\examples\pi_h3_sm75\stop_server.ps1
+```
+
+### API Endpoints
+
+- `GET /health` or `GET /api/status` — GPU telemetry, VRAM, loaded model state, active/queued jobs
+- `POST /api/model/load` — Load & keep `transformer` + `audio_vae` resident in VRAM
+- `POST /api/model/unload` — Unload models and release VRAM
+- `POST /api/probe` — Run staged safety/perf probes (`ops`, `block`, `vram`)
+- `POST /api/sample` — Run sampling job with resident model, returns MP4 + JSON sidecar
+- `GET /api/jobs` / `GET /api/jobs/<id>` — List jobs or inspect live step/block progress and timings
+- `POST /api/jobs/<id>/cancel` — Cancel queued job (or stop running job at next block/step)
+- `GET /outputs/<filename>` — Download generated MP4/JSON/log files (supports Range)
+
+```powershell
+# 1. Load model once into 22GB VRAM
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8195/api/model/load -ContentType 'application/json' -Body (@{
+  transformer = 'F:\models\pi-H3-OrbitQuant-W4A8\transformer_ref_4step'
+  audio_vae   = 'D:\minimax_h3_audio_vae_fp32.safetensors'
+  attention   = 'efficient'
+} | ConvertTo-Json)
+
+# 2. Trigger a lightweight probe
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8195/api/probe -ContentType 'application/json' -Body (@{
+  stages = @('ops', 'block')
+  seq    = 8192
+} | ConvertTo-Json)
+
+# 3. Trigger a 124-frame 0.5MP sampling job (pass wait=$true to block until done)
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8195/api/sample -ContentType 'application/json' -Body (@{
+  condition = 'C:\Users\sheepserver\Desktop\h3_sm75_server_git\outputs\_cat_ref2va.cond.safetensors'
+  width     = 864
+  height    = 576
+  frames    = 124
+  steps     = 4
+  seed      = 4106
+  ffn_chunk = 4096
+  attn_head_chunk = 14
+} | ConvertTo-Json)
+```
