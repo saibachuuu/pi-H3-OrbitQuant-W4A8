@@ -335,15 +335,17 @@ def run_preencoded(args: argparse.Namespace) -> None:
     cond = load_file(str(args.condition), device="cpu")
     prompt_embeds = cond["text"] if "text" in cond else cond["cond"]
     text_token_tags = cond["token_tags"] if "token_tags" in cond else cond["minimax_token_tags"]
+    if resident_dit:
+        prompt_embeds = prompt_embeds.to(device)
     guide_0 = cond.get("guide_0_video")
     guide_1 = cond.get("guide_1_video")
     cond_latents = []
     anchors = []
     if guide_0 is not None:
-        cond_latents.append(guide_0)
+        cond_latents.append(guide_0.to(device) if resident_dit else guide_0)
         anchors.append("first")
     if guide_1 is not None:
-        cond_latents.append(guide_1)
+        cond_latents.append(guide_1.to(device) if resident_dit else guide_1)
         anchors.append("last")
 
     if args.transformer is not None:
@@ -376,6 +378,17 @@ def run_preencoded(args: argparse.Namespace) -> None:
     orig_dit_forward = transformer.forward
 
     def timed_dit_forward(*f_args, **f_kwargs):
+        if resident_dit:
+            for k in (
+                "hidden_states",
+                "audio_hidden_states",
+                "encoder_hidden_states",
+                "timestep",
+                "timestep_indices",
+            ):
+                v = f_kwargs.get(k)
+                if isinstance(v, torch.Tensor) and v.device != device:
+                    f_kwargs[k] = v.to(device)
         torch.cuda.synchronize(device)
         ts = time.perf_counter()
         res = orig_dit_forward(*f_args, **f_kwargs)
