@@ -19,6 +19,7 @@ and padding rows with padding rows); the two documents run as separate mask-free
 
 from __future__ import annotations
 
+import os
 import types
 
 import torch
@@ -29,6 +30,7 @@ from orbitquant.fused.families import int8_attention_allowed, specs
 from orbitquant.fused.groups import RowSource
 from orbitquant.kernels import triton_activation as act
 from orbitquant.kernels import triton_int8_gemm as gemm
+from orbitquant.kernels.sm75 import preferred_float_dtype, supports_native_bf16
 
 FAMILY = "minimax_h3"
 MODEL_CLASSES = ("MiniMaxH3Transformer3DModel", "MiniMaxH3ImageTransformer2DModel")
@@ -75,11 +77,14 @@ def _forward(self, hidden_states, temb, adaln_indices, rotary_emb, attention_mas
         )
     runtime, fused, attn = self.oq_runtime, self.oq_fused, self.attn
     _, seq, dim = hidden_states.shape
+    orig_dtype = hidden_states.dtype
+    native_bf16 = supports_native_bf16(hidden_states.device)
+    work_dtype = orig_dtype if (native_bf16 or orig_dtype != torch.bfloat16) else torch.float16
     shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
         t.contiguous() for t in self.adaln_proj(temb)
     )
     index = adaln_indices.to(torch.int32).contiguous()
-    h = hidden_states[0].clone()
+    h = hidden_states[0].to(work_dtype).clone() if orig_dtype != work_dtype else hidden_states[0].clone()
     source = runtime.input(
         h,
         dim,
@@ -95,6 +100,7 @@ def _forward(self, hidden_states, temb, adaln_indices, rotary_emb, attention_mas
     heads, head_dim = attn.heads, attn.head_dim
     inner = heads * head_dim
     cos, sin = rotary_emb
+    use_rope_bf16 = h.dtype == torch.bfloat16 and native_bf16
     query, key = (
         act.qk_norm_rope_with_triton(
             qkv[:, offset : offset + inner],
@@ -106,7 +112,7 @@ def _forward(self, hidden_states, temb, adaln_indices, rotary_emb, attention_mas
             norm.eps,
             weight_mode=act.QK_WEIGHT_TORCH,
             style=act.ROPE_HALF,
-            rope_bf16=True,
+            rope_bf16=use_rope_bf16,
         )
         for offset, norm in ((0, attn.norm_q), (inner, attn.norm_k))
     )
@@ -134,27 +140,57 @@ def _forward(self, hidden_states, temb, adaln_indices, rotary_emb, attention_mas
         gate_index=index,
         out=h,
     )
-    source = runtime.input(
-        h,
-        dim,
-        norm=act.NORM_RMS_TORCH,
-        mod=act.MOD_SHIFT_SCALE,
-        norm_weight=self.norm2.weight,
-        mod_scale=scale_mlp,
-        mod_shift=shift_mlp,
-        mod_index=index,
-        rms_eps=float(self.norm2.eps),
-    )
-    mid = runtime.linear(fused.ff_in, source, epilogue=gemm.EPILOGUE_SWIGLU)
-    runtime.linear(
-        fused.ff_out,
-        runtime.input(mid, mid.shape[1]),
-        epilogue=gemm.EPILOGUE_RESIDUAL_GATE,
-        residual=h,
-        gate=gate_mlp,
-        gate_index=index,
-        out=h,
-    )
+    ffn_chunk = int(os.environ.get("ORBITQUANT_H3_FFN_CHUNK", "0") or "0")
+    if ffn_chunk > 0 and seq > ffn_chunk:
+        for start in range(0, seq, ffn_chunk):
+            stop = min(start + ffn_chunk, seq)
+            h_chunk = h[start:stop]
+            idx_chunk = index[start:stop]
+            source = runtime.input(
+                h_chunk,
+                dim,
+                norm=act.NORM_RMS_TORCH,
+                mod=act.MOD_SHIFT_SCALE,
+                norm_weight=self.norm2.weight,
+                mod_scale=scale_mlp,
+                mod_shift=shift_mlp,
+                mod_index=idx_chunk,
+                rms_eps=float(self.norm2.eps),
+            )
+            mid = runtime.linear(fused.ff_in, source, epilogue=gemm.EPILOGUE_SWIGLU)
+            runtime.linear(
+                fused.ff_out,
+                runtime.input(mid, mid.shape[1]),
+                epilogue=gemm.EPILOGUE_RESIDUAL_GATE,
+                residual=h_chunk,
+                gate=gate_mlp,
+                gate_index=idx_chunk,
+                out=h_chunk,
+            )
+    else:
+        source = runtime.input(
+            h,
+            dim,
+            norm=act.NORM_RMS_TORCH,
+            mod=act.MOD_SHIFT_SCALE,
+            norm_weight=self.norm2.weight,
+            mod_scale=scale_mlp,
+            mod_shift=shift_mlp,
+            mod_index=index,
+            rms_eps=float(self.norm2.eps),
+        )
+        mid = runtime.linear(fused.ff_in, source, epilogue=gemm.EPILOGUE_SWIGLU)
+        runtime.linear(
+            fused.ff_out,
+            runtime.input(mid, mid.shape[1]),
+            epilogue=gemm.EPILOGUE_RESIDUAL_GATE,
+            residual=h,
+            gate=gate_mlp,
+            gate_index=index,
+            out=h,
+        )
+    if h.dtype != orig_dtype:
+        h = h.to(orig_dtype)
     return h[None]
 
 
@@ -205,7 +241,7 @@ def add_modulation_tables(model, timesteps: int, device=None) -> None:
     hidden = model.config.hidden_size
     dtype = model.transformer_blocks[0].adaln_proj.linear.weight.dtype
     if dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        dtype = torch.bfloat16
+        dtype = preferred_float_dtype(device)
     for block in model.transformer_blocks:
         block.adaln_proj = ModulationTable(timesteps, 6 * hidden, dtype=dtype, device=device)
     model.oq_modulation = ModulationKeys(timesteps, hidden, dtype=dtype, device=device)

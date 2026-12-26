@@ -108,3 +108,50 @@ def sm75_gemm_chunk_rows() -> int:
     if value < 64:
         raise ValueError(f"ORBITQUANT_SM75_GEMM_CHUNK must be >= 64, got {value}")
     return value
+
+
+def cast_bf16_module_to_fp16(
+    module: torch.nn.Module,
+    *,
+    keep_fp32_names: tuple[str, ...] = ("row_norms", "scales", "scale_factor"),
+) -> dict[str, int]:
+    """Convert BF16 parameters/buffers in ``module`` to native FP16 for SM75 Turing GPUs.
+
+    Quantized integer weights (``uint8``/``int8``/``int32``) and FP32 tensors are untouched.
+    Scale/norm metadata matching ``keep_fp32_names`` is promoted to FP32 instead of FP16 to
+    avoid dynamic-range loss.
+    """
+    converted_fp16 = 0
+    promoted_fp32 = 0
+
+    def _should_keep_fp32(full_name: str) -> bool:
+        leaf = full_name.rsplit(".", 1)[-1]
+        return leaf in keep_fp32_names
+
+    for mod_name, sub in module.named_modules():
+        for pname, param in list(sub._parameters.items()):
+            if param is None or param.dtype != torch.bfloat16:
+                continue
+            full = f"{mod_name}.{pname}" if mod_name else pname
+            if _should_keep_fp32(full):
+                sub._parameters[pname] = torch.nn.Parameter(
+                    param.data.to(torch.float32), requires_grad=param.requires_grad
+                )
+                promoted_fp32 += 1
+            else:
+                sub._parameters[pname] = torch.nn.Parameter(
+                    param.data.to(torch.float16), requires_grad=param.requires_grad
+                )
+                converted_fp16 += 1
+        for bname, buf in list(sub._buffers.items()):
+            if buf is None or buf.dtype != torch.bfloat16:
+                continue
+            full = f"{mod_name}.{bname}" if mod_name else bname
+            if _should_keep_fp32(full):
+                sub._buffers[bname] = buf.to(torch.float32)
+                promoted_fp32 += 1
+            else:
+                sub._buffers[bname] = buf.to(torch.float16)
+                converted_fp16 += 1
+    return {"fp16": converted_fp16, "fp32": promoted_fp32}
+

@@ -17,11 +17,12 @@ from torch import nn
 from orbitquant.fused.groups import PackedGroup, RowSource
 from orbitquant.fused.runtime import FusedRuntime
 from orbitquant.kernels import on_input_gpu
+from orbitquant.kernels.sm75 import preferred_float_dtype
 from orbitquant.layers import OrbitQuantLinear
 
 
 class FusedLinear(nn.Module):
-    """One packed projection on the fused runtime; bf16 output of the input's shape."""
+    """One packed projection on the fused runtime; native low-precision output of input shape."""
 
     def __init__(self, group: PackedGroup, runtime: FusedRuntime):
         super().__init__()
@@ -32,11 +33,15 @@ class FusedLinear(nn.Module):
 
     @on_input_gpu
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        target_dtype = preferred_float_dtype(x.device)
         rows = x.reshape(-1, self.in_features)
-        if rows.dtype != torch.bfloat16 or not rows.is_contiguous():
-            rows = rows.to(torch.bfloat16).contiguous()
+        if rows.dtype != target_dtype or not rows.is_contiguous():
+            rows = rows.to(target_dtype).contiguous()
         runtime = self.oq_runtime
         out = runtime.linear(self.group, runtime.input(rows, self.in_features))
+        if out.dtype != orig_dtype and orig_dtype in (torch.float16, torch.bfloat16, torch.float32):
+            out = out.to(orig_dtype)
         return out.reshape(*x.shape[:-1], self.out_features)
 
 

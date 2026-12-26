@@ -28,10 +28,11 @@ from orbitquant.kernels.native_packed_matmul import (
     matmul_stq_with_native_cuda_kernel,
     native_stq_product_available,
 )
-from orbitquant.kernels.triton_attention import int8_attention_with_triton
+from orbitquant.kernels.sm75 import preferred_float_dtype, supports_native_bf16, supports_triton_int8_dot
+from orbitquant.kernels.triton_attention import int8_attention_with_triton, sm75_attention
 from orbitquant.rotations import get_pre_rotation, get_rpbh_rotation
 
-ATTENTION_BACKENDS = ("int8", "flash", "cudnn", "sdpa")
+ATTENTION_BACKENDS = ("int8", "flash", "cudnn", "sdpa", "efficient", "triton_fp16")
 
 
 class FusedInput:
@@ -211,15 +212,38 @@ class FusedRuntime:
                     bias=bias,
                 )
             return gemm.matmul_int8_scaled_with_triton(
-                codes, self._decode(group), norms, group.row_scales(), alpha=group.alpha, **common
+                codes,
+                self._decode(group),
+                norms,
+                group.row_scales(),
+                alpha=group.alpha,
+                output_dtype=preferred_float_dtype(codes.device) if out is None else out.dtype,
+                **common,
             )
         if isinstance(group, Int8Group):
             codes, scales = act.quantize_rows_int8_with_triton(source.dense())
             return gemm.matmul_int8_scaled_with_triton(
-                codes, group.q, scales, group.scales, scale_mode=1, **common
+                codes,
+                group.q,
+                scales,
+                group.scales,
+                scale_mode=1,
+                output_dtype=preferred_float_dtype(codes.device) if out is None else out.dtype,
+                **common,
             )
         if isinstance(group, Bf16Group):
-            return _dense_epilogue(F.linear(source.dense(), group.weight, bias), **common)
+            dense_x = source.dense()
+            weight = group.weight
+            b = bias
+            if not supports_native_bf16(dense_x.device):
+                target_dtype = preferred_float_dtype(dense_x.device)
+                if dense_x.dtype != target_dtype:
+                    dense_x = dense_x.to(target_dtype)
+                if weight.dtype != target_dtype:
+                    weight = weight.to(target_dtype)
+                if b is not None and b.dtype != target_dtype:
+                    b = b.to(target_dtype)
+            return _dense_epilogue(F.linear(dense_x, weight, b), **common)
         raise TypeError(f"unknown fused group {type(group).__name__}")
 
     def attention(
@@ -232,10 +256,20 @@ class FusedRuntime:
         sm_scale: float | None = None,
     ) -> torch.Tensor:
         """``[1, S, H, D]`` query, ``[1, S, Hkv, D]`` key/value -> ``[1, S, H, D]``."""
+        if not supports_triton_int8_dot(query.device):
+            mode = (
+                self.attention_backend
+                if self.attention_backend in ("efficient", "triton_fp16", "sdpa")
+                else None
+            )
+            return sm75_attention(query, key, value, sm_scale=sm_scale, mode=mode)
+        if self.attention_backend == "triton_fp16":
+            return sm75_attention(query, key, value, sm_scale=sm_scale, mode="triton_fp16")
         if self.attention_backend == "int8" and int8_allowed:
             return int8_attention_with_triton(query, key, value, sm_scale=sm_scale)
         backend = {
             "cudnn": SDPBackend.CUDNN_ATTENTION,
+            "efficient": SDPBackend.EFFICIENT_ATTENTION,
             "sdpa": None,
         }.get(self.attention_backend, SDPBackend.FLASH_ATTENTION)
         kwargs = dict(scale=sm_scale, enable_gqa=query.shape[2] != key.shape[2])
