@@ -17,6 +17,7 @@ from __future__ import annotations
 import torch
 
 from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
+from orbitquant.kernels.sm75 import preferred_float_dtype
 from orbitquant.kernels.triton_cuda import _load_triton
 
 triton, tl = _load_triton()
@@ -55,23 +56,41 @@ def _bf16(x):
 
 
 @triton.jit
-def _normalize(x, w_ptr, offs, mask, D: tl.constexpr, rms_eps, NORM: tl.constexpr):
+def _round_low(x, USE_FP16: tl.constexpr):
+    if USE_FP16:
+        return x.to(tl.float16).to(tl.float32)
+    return x.to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _normalize(
+    x, w_ptr, offs, mask, D: tl.constexpr, rms_eps, NORM: tl.constexpr, USE_FP16: tl.constexpr
+):
     if NORM == 4:
         mean = libdevice.div_rn(tl.sum(x, axis=0), D * 1.0)
         centered = tl.where(mask, x - mean, 0.0)
         var = libdevice.div_rn(tl.sum(centered * centered, axis=0), D * 1.0)
-        return _bf16(centered * libdevice.rsqrt(var + rms_eps))
+        return _round_low(centered * libdevice.rsqrt(var + rms_eps), USE_FP16)
     if NORM == 0:
         return x
     mean_sq = libdevice.div_rn(tl.sum(x * x, axis=0), D * 1.0)
     inv = libdevice.rsqrt(mean_sq + rms_eps)
     if NORM == 1:
-        return _bf16(x * inv * (tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32) + 1.0))
+        return _round_low(
+            x * inv * (tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32) + 1.0),
+            USE_FP16,
+        )
     if NORM == 2:
-        return _bf16(_bf16(x * inv) * tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32))
+        return _round_low(
+            _round_low(x * inv, USE_FP16)
+            * tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32),
+            USE_FP16,
+        )
     if NORM == 5:
-        return _bf16(x * inv * tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32))
-    return _bf16(x * inv)
+        return _round_low(
+            x * inv * tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32), USE_FP16
+        )
+    return _round_low(x * inv, USE_FP16)
 
 
 @triton.jit
@@ -95,6 +114,7 @@ def _prologue_kernel(
     MOD: tl.constexpr,
     ROW_INDEXED: tl.constexpr,
     STORE_Y: tl.constexpr,
+    USE_FP16: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, DP2)
@@ -102,21 +122,28 @@ def _prologue_kernel(
     x = tl.load(x_ptr + row * x_stride + offs, mask=mask, other=0.0).to(tl.float32)
     if MULTIPLY:
         x2 = tl.load(x2_ptr + row * x2_stride + offs, mask=mask, other=0.0).to(tl.float32)
-        y = _bf16(x * x2)
+        y = _round_low(x * x2, USE_FP16)
     else:
-        y = _normalize(x, w_ptr, offs, mask, D, rms_eps, NORM)
+        y = _normalize(x, w_ptr, offs, mask, D, rms_eps, NORM, USE_FP16)
         if MOD != 0:
             mod_row = tl.load(index_ptr + row).to(tl.int64) * mod_stride if ROW_INDEXED else 0
             scale = tl.load(scale_ptr + mod_row + offs, mask=mask, other=0.0).to(tl.float32)
             if MOD == 1:
                 shift = tl.load(shift_ptr + mod_row + offs, mask=mask, other=0.0).to(tl.float32)
-                y = _bf16(_bf16(_bf16(1.0 + scale) * y) + shift)
+                y = _round_low(
+                    _round_low(_round_low(1.0 + scale, USE_FP16) * y, USE_FP16) + shift,
+                    USE_FP16,
+                )
             elif MOD == 2:
-                y = _bf16(y * scale)
+                y = _round_low(y * scale, USE_FP16)
             else:
-                y = _bf16(_bf16(1.0 + scale) * y)
+                y = _round_low(_round_low(1.0 + scale, USE_FP16) * y, USE_FP16)
     if STORE_Y:
-        tl.store(y_ptr + row * D + offs, y.to(tl.bfloat16), mask=mask)
+        if USE_FP16:
+            y_store = tl.minimum(tl.maximum(y, -65504.0), 65504.0).to(y_ptr.dtype.element_ty)
+        else:
+            y_store = y.to(y_ptr.dtype.element_ty)
+        tl.store(y_ptr + row * D + offs, y_store, mask=mask)
     tl.store(norms_ptr + row, tl.sqrt(tl.sum(y * y, axis=0)))
 
 
@@ -414,7 +441,9 @@ def _rpbh_absmax_int8_kernel(
             values = tl.load(base + cols, mask=mask, other=0.0)
             if PRE:
                 values = _signed_gather(values, pre_perm_ptr, pre_signs_ptr, cols, mask)
-                values = (_fwht(values, DP2, PRE_STAGES) * pre_inv_sqrt_block).to(tl.bfloat16)
+                values = (_fwht(values, DP2, PRE_STAGES) * pre_inv_sqrt_block).to(
+                    y_ptr.dtype.element_ty
+                )
             values = _signed_gather(values, perm_ptr, signs_ptr, cols, mask)
         else:
             src = tl.load(perm_ptr + cols, mask=mask, other=0).to(tl.int32)
@@ -644,7 +673,7 @@ class ActivationQuantizer:
         # The eager model rounds the prologue output to bf16, then the layer rotates it. The
         # fused kernel reads that bf16 output; RPBHRotator keeps a plain wider input's dtype.
         plain = prologue == PROLOGUE_NONE and norm in (None, NORM_NONE) and mod in (None, MOD_NONE)
-        if self.fused_pre_rotation and (not plain or x.dtype == torch.bfloat16):
+        if self.fused_pre_rotation and (not plain or x.dtype in (torch.bfloat16, torch.float16)):
             return self._quantize(x, pre_rotate=True, **fields)
         y = x if plain else self._quantize(x, prologue_only=True, **fields)[0]
         return self._quantize(self.pre_rotator(y))
@@ -678,9 +707,13 @@ class ActivationQuantizer:
         if mod is not None:
             mod_mode = mod
         plain = not multiply and norm_mode == NORM_NONE and mod_mode == MOD_NONE
-        if self.absmax and plain and not prologue_only and x.dtype == torch.bfloat16:
-            # The absmax kernel reads a plain bf16 row at any row stride; the token norms of a
-            # prologue pass would only be overwritten by the scales.
+        work_dtype = (
+            x.dtype if x.dtype in (torch.bfloat16, torch.float16) else preferred_float_dtype(x.device)
+        )
+        use_fp16 = work_dtype == torch.float16
+        if self.absmax and plain and not prologue_only and x.dtype in (torch.bfloat16, torch.float16):
+            # The absmax kernel reads a plain low-precision row at any row stride; the token norms
+            # of a prologue pass would only be overwritten by the scales.
             return self._absmax(x, pre_rotate)
         if x2 is not None and (x2.dim() != 2 or x2.stride(1) != 1):
             x2 = x2.reshape(rows, self.dim).contiguous()
@@ -689,13 +722,16 @@ class ActivationQuantizer:
             mod_scale = mod_scale.reshape(-1, self.dim).contiguous()
             if mod_shift is not None:
                 mod_shift = mod_shift.reshape(-1, self.dim).contiguous()
-        # Without a prologue a bf16 input row is its own prologue output; only norms are written.
+        # Without a prologue a low-precision input row is its own prologue output; only norms are written.
         passthrough = (
-            plain and not prologue_only and x.dtype == torch.bfloat16 and x.stride(0) == self.dim
+            plain
+            and not prologue_only
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and x.stride(0) == self.dim
         )
         y = x
         if not passthrough:
-            y = torch.empty((rows, self.dim), device=x.device, dtype=torch.bfloat16)
+            y = torch.empty((rows, self.dim), device=x.device, dtype=work_dtype)
         norms = torch.empty(rows, device=x.device, dtype=torch.float32)
         q = torch.empty((rows, self.dim), device=x.device, dtype=torch.int8)
         if rows == 0:
@@ -720,8 +756,9 @@ class ActivationQuantizer:
             MOD=int(mod_mode),
             ROW_INDEXED=mod_index is not None,
             STORE_Y=not passthrough,
+            USE_FP16=use_fp16,
             num_warps=8,
-            # Under FP contraction the compiler folds the bf16 round trips that mirror the
+            # Under FP contraction the compiler folds the low-precision round trips that mirror the
             # eager ops' rounding (extf(truncf(x)) -> x) and fuses the multiply-adds.
             enable_fp_fusion=False,
         )
@@ -828,14 +865,23 @@ ROPE_HALF = 1  # rotate_half: channel i pairs with i + rotary_dim / 2
 
 
 @triton.jit
-def _qk_normalize(x, inv, w_ptr, offs, mask, WEIGHT: tl.constexpr):
+def _qk_normalize(x, inv, w_ptr, offs, mask, WEIGHT: tl.constexpr, USE_FP16: tl.constexpr):
     if WEIGHT == 1:
-        return _bf16(x * inv * (tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32) + 1.0))
+        return _round_low(
+            x * inv * (tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32) + 1.0),
+            USE_FP16,
+        )
     if WEIGHT == 2:
-        return _bf16(_bf16(x * inv) * tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32))
+        return _round_low(
+            _round_low(x * inv, USE_FP16)
+            * tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32),
+            USE_FP16,
+        )
     if WEIGHT == 3:
-        return _bf16(x * inv * tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32))
-    return _bf16(x * inv)
+        return _round_low(
+            x * inv * tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32), USE_FP16
+        )
+    return _round_low(x * inv, USE_FP16)
 
 
 @triton.jit
@@ -858,6 +904,7 @@ def _qk_norm_rope_kernel(
     WEIGHT: tl.constexpr,
     STYLE: tl.constexpr,
     ROPE_BF16: tl.constexpr,
+    USE_FP16: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
@@ -867,7 +914,7 @@ def _qk_norm_rope_kernel(
     x = tl.load(base + offs, mask=mask, other=0.0).to(tl.float32)
     mean_sq = libdevice.div_rn(tl.sum(x * x, axis=0), HEAD_DIM * 1.0)
     inv = libdevice.rsqrt(mean_sq + rms_eps)
-    y = _qk_normalize(x, inv, w_ptr, offs, mask, WEIGHT)
+    y = _qk_normalize(x, inv, w_ptr, offs, mask, WEIGHT, USE_FP16)
     if ROT > 0:
         rot_mask = offs < ROT
         if STYLE == 0:
@@ -877,17 +924,21 @@ def _qk_norm_rope_kernel(
             partner = tl.where(offs < ROT // 2, offs + ROT // 2, offs - ROT // 2)
             sign = tl.where(offs < ROT // 2, -1.0, 1.0)
         xp = tl.load(base + partner, mask=rot_mask, other=0.0).to(tl.float32)
-        yp = _qk_normalize(xp, inv, w_ptr, partner, rot_mask, WEIGHT)
+        yp = _qk_normalize(xp, inv, w_ptr, partner, rot_mask, WEIGHT, USE_FP16)
         cos = tl.load(cos_ptr + row * rope_stride + offs, mask=rot_mask, other=0.0).to(tl.float32)
         sin = tl.load(sin_ptr + row * rope_stride + offs, mask=rot_mask, other=0.0).to(tl.float32)
         if ROPE_BF16:
-            rotated = _bf16(_bf16(y * _bf16(cos)) + _bf16(sign * yp * _bf16(sin)))
+            rotated = _round_low(
+                _round_low(y * _round_low(cos, USE_FP16), USE_FP16)
+                + _round_low(sign * yp * _round_low(sin, USE_FP16), USE_FP16),
+                USE_FP16,
+            )
         else:
             rotated = y * cos + sign * yp * sin
         y = tl.where(rot_mask, rotated, y)
     y = tl.where(mask, y, 0.0)
     dst = out_ptr + row * out_row_stride + head * out_head_stride
-    tl.store(dst + offs, y.to(tl.bfloat16), mask=offs < OUT_DIM)
+    tl.store(dst + offs, y.to(out_ptr.dtype.element_ty), mask=offs < OUT_DIM)
 
 
 def qk_norm_rope_with_triton(
@@ -910,14 +961,18 @@ def qk_norm_rope_with_triton(
 
     ``src`` is a ``[rows, >= heads * head_dim]`` strided view; ``cos``/``sin`` are
     ``[rows, rotary_dim]`` (``None`` skips the rotation). Channels past ``rotary_dim`` pass
-    through. Returns ``[1, rows, heads, out_dim]`` bf16 (``out_dim >= head_dim`` zero-pads each
-    head); ``out`` may be a row slice of a larger buffer. Multiplies and adds are not contracted
-    into FMAs, as in the eager elementwise ops.
+    through. Returns ``[1, rows, heads, out_dim]`` matching ``src``'s low-precision dtype
+    (fp16 on SM75, bf16 on SM80+; ``out_dim >= head_dim`` zero-pads each head); ``out`` may
+    be a row slice of a larger buffer.
     """
     rows = src.shape[0]
     out_dim = head_dim if out_dim is None else int(out_dim)
     if out is None:
-        out = torch.empty((1, rows, heads, out_dim), device=src.device, dtype=torch.bfloat16)
+        out_dtype = (
+            src.dtype if src.dtype in (torch.bfloat16, torch.float16) else preferred_float_dtype(src.device)
+        )
+        out = torch.empty((1, rows, heads, out_dim), device=src.device, dtype=out_dtype)
+    use_fp16 = out.dtype == torch.float16
     rotary = 0 if cos is None else int(rotary_dim or cos.shape[-1])
     if rows:
         _qk_norm_rope_kernel[(rows, heads)](
@@ -938,7 +993,8 @@ def qk_norm_rope_with_triton(
             ROT=rotary,
             WEIGHT=int(weight_mode) if weight is not None else QK_WEIGHT_NONE,
             STYLE=int(style),
-            ROPE_BF16=bool(rope_bf16),
+            ROPE_BF16=bool(rope_bf16) and not use_fp16,
+            USE_FP16=use_fp16,
             num_warps=1 if head_dim <= 128 else 2,
             enable_fp_fusion=False,
         )
@@ -961,16 +1017,20 @@ def _postnorm_residual_kernel(
     rms_eps,
     NORM: tl.constexpr,
     ROW_INDEXED: tl.constexpr,
+    USE_FP16: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, DP2)
     mask = offs < D
     x = tl.load(x_ptr + row * x_stride + offs, mask=mask, other=0.0).to(tl.float32)
-    n = _normalize(x, w_ptr, offs, mask, D, rms_eps, NORM)
+    n = _normalize(x, w_ptr, offs, mask, D, rms_eps, NORM, USE_FP16)
     gate_row = tl.load(index_ptr + row).to(tl.int64) * gate_stride if ROW_INDEXED else 0
     gate = tl.load(gate_ptr + gate_row + offs, mask=mask, other=0.0).to(tl.float32)
     res = tl.load(res_ptr + row * res_stride + offs, mask=mask, other=0.0).to(tl.float32)
-    tl.store(out_ptr + row * res_stride + offs, (res + _bf16(gate * n)).to(tl.bfloat16), mask=mask)
+    out = res + _round_low(gate * n, USE_FP16)
+    if USE_FP16:
+        out = tl.minimum(tl.maximum(out, -65504.0), 65504.0)
+    tl.store(out_ptr + row * res_stride + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def postnorm_residual_with_triton(
@@ -1004,6 +1064,7 @@ def postnorm_residual_with_triton(
             rms_eps=float(rms_eps),
             NORM=int(norm),
             ROW_INDEXED=gate_index is not None,
+            USE_FP16=out.dtype == torch.float16,
             num_warps=8,
             enable_fp_fusion=False,
         )
