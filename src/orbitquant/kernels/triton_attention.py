@@ -24,6 +24,7 @@ strided (e.g. a column slice of a fused Q|K|V GEMM output). Keys and values may 
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -178,6 +179,8 @@ def _scaled_fp16_values(v):
     power-of-two factor of each head (1 for heads already within it)."""
     peak = torch.linalg.vector_norm(v, ord=math.inf, dim=(0, 2), dtype=torch.float32)
     scales = torch.exp2(torch.ceil(torch.log2(peak / V_LIMIT)).clamp_(min=0))
+    if v.dtype == torch.float16 and not bool((scales > 1.0).any()):
+        return v, scales
     return (v / scales[:, None].to(v.dtype)).to(torch.float16), scales
 
 
@@ -309,6 +312,18 @@ def fp16_attention_with_triton_sm75(
     return out
 
 
+def _sm75_attn_head_chunk(seq: int, heads: int) -> int:
+    raw = os.environ.get("ORBITQUANT_SM75_ATTN_HEAD_CHUNK", "").strip()
+    if raw:
+        val = int(raw)
+        return val if val > 0 else heads
+    # On Turing SM75 with long sequences, chunking heads keeps each SDPA kernel short
+    # (avoiding Windows WDDM TDR and peak power/workspace spikes) with negligible overhead.
+    if seq >= 8192 and heads >= 16:
+        return 14 if heads % 14 == 0 else 8
+    return heads
+
+
 def sm75_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -319,14 +334,33 @@ def sm75_attention(
 ) -> torch.Tensor:
     """SM75 attention dispatcher: CUTLASS Memory-Efficient FP16 SDPA or SM75 Triton FP16."""
     selected = sm75_attention_mode() if mode is None else mode
+    seq, heads = query.shape[1], query.shape[2]
+    kv_heads = key.shape[2]
+    groups = heads // kv_heads
+    head_chunk = _sm75_attn_head_chunk(seq, heads)
+    if head_chunk < heads and head_chunk % groups == 0:
+        out = torch.empty_like(query)
+        kv_chunk = head_chunk // groups
+        for h0 in range(0, heads, head_chunk):
+            h1 = min(h0 + head_chunk, heads)
+            k0 = h0 // groups
+            k1 = min(k0 + kv_chunk, kv_heads)
+            out[:, :, h0:h1, :] = sm75_attention(
+                query[:, :, h0:h1, :],
+                key[:, :, k0:k1, :],
+                value[:, :, k0:k1, :],
+                sm_scale=sm_scale,
+                mode=selected,
+            )
+        return out
     if selected == "triton_fp16":
         return fp16_attention_with_triton_sm75(query, key, value, sm_scale=sm_scale)
     orig_dtype = query.dtype
     v16, v_scales = _scaled_fp16_values(value[0])
-    q16 = query.to(torch.float16).transpose(1, 2)
-    k16 = key.to(torch.float16).transpose(1, 2)
+    q16 = (query if query.dtype == torch.float16 else query.to(torch.float16)).transpose(1, 2)
+    k16 = (key if key.dtype == torch.float16 else key.to(torch.float16)).transpose(1, 2)
     v16_t = v16.unsqueeze(0).transpose(1, 2)
-    kwargs = dict(scale=sm_scale, enable_gqa=query.shape[2] != key.shape[2])
+    kwargs = dict(scale=sm_scale, enable_gqa=heads != kv_heads)
     if selected == "efficient":
         with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
             out = F.scaled_dot_product_attention(q16, k16, v16_t, **kwargs)
@@ -334,8 +368,7 @@ def sm75_attention(
         out = F.scaled_dot_product_attention(q16, k16, v16_t, **kwargs)
     out = out.transpose(1, 2)
     if bool((v_scales > 1.0).any()):
-        repeat = query.shape[2] // key.shape[2]
-        scale_h = v_scales.repeat_interleave(repeat) if repeat > 1 else v_scales
+        scale_h = v_scales.repeat_interleave(groups) if groups > 1 else v_scales
         out = (out.float() * scale_h[None, None, :, None]).to(orig_dtype)
     elif out.dtype != orig_dtype:
         out = out.to(orig_dtype)

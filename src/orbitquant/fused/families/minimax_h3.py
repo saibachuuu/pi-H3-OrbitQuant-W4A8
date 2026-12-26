@@ -131,6 +131,7 @@ def _forward(self, hidden_states, temb, adaln_indices, rotary_emb, attention_mas
                     value[:, rows],
                     int8_allowed=self.oq_int8_attention,
                 )
+    del qkv, query, key, value
     runtime.linear(
         fused.out,
         runtime.input(att.reshape(seq, inner), inner),
@@ -140,7 +141,13 @@ def _forward(self, hidden_states, temb, adaln_indices, rotary_emb, attention_mas
         gate_index=index,
         out=h,
     )
-    ffn_chunk = int(os.environ.get("ORBITQUANT_H3_FFN_CHUNK", "0") or "0")
+    del att
+    ffn_chunk_env = os.environ.get("ORBITQUANT_H3_FFN_CHUNK", "").strip()
+    if ffn_chunk_env:
+        ffn_chunk = int(ffn_chunk_env)
+    else:
+        # Default to 4096-row FFN chunking on pre-Ampere GPUs to cap VRAM spikes.
+        ffn_chunk = 4096 if not native_bf16 else 0
     if ffn_chunk > 0 and seq > ffn_chunk:
         for start in range(0, seq, ffn_chunk):
             stop = min(start + ffn_chunk, seq)

@@ -143,7 +143,7 @@ def load_transformer_sm75(
     )
     from lakonlab.models.architectures.diffusers.minimax_h3 import _MiniMaxH3Transformer3DModelMod
     from orbitquant.config import OrbitQuantConfig
-    from orbitquant.fused import finalize, prepare_skeleton
+    from orbitquant.fused import finalize, fuse_linears, prepare_skeleton
     from orbitquant.layers import OrbitQuantLinear
     from orbitquant.modeling import _parent_and_child, _set_child
     from safetensors.torch import load_file
@@ -197,11 +197,16 @@ def load_transformer_sm75(
         block.forward = forward
 
     if sm75:
+        if hasattr(model, "token_refiner"):
+            fused_refiner = fuse_linears(model.token_refiner, config=config)
+        else:
+            fused_refiner = 0
         cast_stats = cast_bf16_module_to_fp16(model)
         # Never pick FlashAttention 3 or Ampere+ SageAttention on Turing SM75.
         set_attention_backends(model, backend="native", overrides={"self.dwd_pixel_refiner": "native"})
         print(
-            f"[SM75] Transformer adapted: attention={attention}, cast={cast_stats}",
+            f"[SM75] Transformer adapted: attention={attention}, "
+            f"fused_token_refiner={fused_refiner}, cast={cast_stats}",
             flush=True,
         )
     else:
@@ -318,6 +323,8 @@ def run_preencoded(args: argparse.Namespace) -> None:
         os.environ["ORBITQUANT_H3_FFN_CHUNK"] = str(args.ffn_chunk)
     if args.gemm_chunk > 0:
         os.environ["ORBITQUANT_SM75_GEMM_CHUNK"] = str(args.gemm_chunk)
+    if args.attn_head_chunk > 0:
+        os.environ["ORBITQUANT_SM75_ATTN_HEAD_CHUNK"] = str(args.attn_head_chunk)
     if args.attention is not None:
         os.environ["ORBITQUANT_SM75_ATTN"] = (
             args.attention if args.attention in ("efficient", "triton_fp16", "sdpa") else "efficient"
@@ -435,6 +442,31 @@ def run_preencoded(args: argparse.Namespace) -> None:
         return res
 
     audio_vae.decode = timed_audio_decode
+
+    if args.block_log > 0 or args.inter_block_sleep_ms > 0:
+        for b_idx, blk in enumerate(transformer.transformer_blocks):
+            orig_blk_fwd = blk.forward
+
+            def _traced_blk_fwd(
+                *b_args, _orig=orig_blk_fwd, _idx=b_idx, _n=len(transformer.transformer_blocks)
+            ):
+                ts_b = time.perf_counter()
+                out_b = _orig(*b_args)
+                if args.block_log > 0 and ((_idx + 1) % args.block_log == 0 or _idx == 0 or _idx + 1 == _n):
+                    torch.cuda.synchronize(device)
+                    alloc_mb = torch.cuda.memory_allocated(device) / (1024 * 1024)
+                    res_mb = torch.cuda.memory_reserved(device) / (1024 * 1024)
+                    print(
+                        f"[SM75]     block {_idx + 1:02d}/{_n}: {(time.perf_counter() - ts_b) * 1000:.1f} ms "
+                        f"| alloc={alloc_mb:.0f} MiB | reserved={res_mb:.0f} MiB",
+                        flush=True,
+                    )
+                if args.inter_block_sleep_ms > 0:
+                    torch.cuda.synchronize(device)
+                    time.sleep(args.inter_block_sleep_ms / 1000.0)
+                return out_b
+
+            blk.forward = _traced_blk_fwd
 
     pipe = PreEncodedDWDBlocks().init_pipeline()
     pipe.update_components(
@@ -567,9 +599,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Attention backend override (default on SM75: efficient CUTLASS FP16 SDPA)",
     )
-    parser.add_argument("--ffn-chunk", type=int, default=0, help="Optional DiT FFN row chunk (e.g. 4096)")
+    parser.add_argument("--ffn-chunk", type=int, default=4096, help="DiT FFN row chunk (default: 4096 on SM75)")
     parser.add_argument("--dwd-ffn-chunk", type=int, default=4096, help="DWD pixel refiner FFN row chunk")
     parser.add_argument("--gemm-chunk", type=int, default=2048, help="SM75 cuBLASLt INT8 GEMM row chunk")
+    parser.add_argument("--attn-head-chunk", type=int, default=14, help="SM75 attention head chunk (0=no chunk)")
+    parser.add_argument("--block-log", type=int, default=0, help="Log every N transformer blocks (0=off)")
+    parser.add_argument("--inter-block-sleep-ms", type=float, default=0.0, help="Optional cooldown ms between blocks")
     parser.add_argument("--force-offload", action="store_true", help="Force offload-extra even on >=18 GiB GPU")
     return parser
 
