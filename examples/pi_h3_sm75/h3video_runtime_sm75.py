@@ -154,7 +154,7 @@ def load_transformer_sm75(
     layout = json.loads((path / "fused_layout.json").read_text())
 
     sm75 = is_pre_ampere_cuda(torch.device("cuda") if torch.cuda.is_available() else None)
-    if attention is None:
+    if attention is None or attention == "auto":
         attention = sm75_attention_mode() if sm75 else "int8"
 
     with init_empty_weights(include_buffers=False):
@@ -326,9 +326,7 @@ def run_preencoded(args: argparse.Namespace) -> None:
     if args.attn_head_chunk > 0:
         os.environ["ORBITQUANT_SM75_ATTN_HEAD_CHUNK"] = str(args.attn_head_chunk)
     if args.attention is not None:
-        os.environ["ORBITQUANT_SM75_ATTN"] = (
-            args.attention if args.attention in ("efficient", "triton_fp16", "sdpa") else "efficient"
-        )
+        os.environ["ORBITQUANT_SM75_ATTN"] = args.attention
 
     print(
         f"[SM75] GPU={torch.cuda.get_device_name(device)} ({total_gib:.2f} GiB), "
@@ -595,9 +593,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument(
         "--attention",
-        choices=("efficient", "triton_fp16", "sdpa", "int8"),
+        choices=("auto", "int8", "efficient", "triton_fp16", "sdpa"),
         default=None,
-        help="Attention backend override (default on SM75: efficient CUTLASS FP16 SDPA)",
+        help="Attention backend override (default on SM75: auto -> comfy_kitchen int8 if available else efficient)",
     )
     parser.add_argument("--ffn-chunk", type=int, default=4096, help="DiT FFN row chunk (default: 4096 on SM75)")
     parser.add_argument("--dwd-ffn-chunk", type=int, default=4096, help="DWD pixel refiner FFN row chunk")

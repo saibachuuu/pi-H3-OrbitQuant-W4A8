@@ -22,7 +22,7 @@ from functools import lru_cache
 import torch
 
 SM75_MAX_SHARED_MEMORY_BYTES = 64 * 1024
-_SM75_ATTN_MODES = ("efficient", "triton_fp16", "sdpa")
+_SM75_ATTN_MODES = ("auto", "int8", "efficient", "triton_fp16", "sdpa")
 
 
 def force_sm75_enabled() -> bool:
@@ -91,11 +91,33 @@ def preferred_float_dtype(device: torch.device | int | str | None = None) -> tor
     return torch.bfloat16 if supports_native_bf16(device) else torch.float16
 
 
-def sm75_attention_mode() -> str:
-    """Preferred attention kernel mode on SM75: ``efficient`` (CUTLASS SDPA), ``triton_fp16`` or ``sdpa``."""
-    mode = os.environ.get("ORBITQUANT_SM75_ATTN", "efficient").strip().lower()
+@lru_cache(maxsize=16)
+def _cached_comfy_kitchen_int8(index: int) -> bool:
+    try:
+        import comfy_kitchen
+
+        return bool(comfy_kitchen.int8_attention_is_available(torch.device("cuda", index)))
+    except Exception:
+        return False
+
+
+def supports_comfy_kitchen_int8_attention(device: torch.device | int | str | None = None) -> bool:
+    """Return True when ``comfy_kitchen.int8_attention`` native CUDA kernel is available."""
+    index = _device_index(device)
+    if index is None:
+        return False
+    return _cached_comfy_kitchen_int8(index)
+
+
+def sm75_attention_mode(device: torch.device | int | str | None = None) -> str:
+    """Preferred attention kernel mode on SM75: ``int8`` (comfy_kitchen CUDA INT8), ``efficient``
+    (CUTLASS FP16 SDPA), ``triton_fp16``, or ``sdpa``. Defaults to ``auto`` (``int8`` when
+    ``comfy_kitchen`` is available, else ``efficient``)."""
+    mode = os.environ.get("ORBITQUANT_SM75_ATTN", "auto").strip().lower()
     if mode not in _SM75_ATTN_MODES:
         raise ValueError(f"ORBITQUANT_SM75_ATTN must be one of {_SM75_ATTN_MODES}, got {mode!r}")
+    if mode == "auto":
+        return "int8" if supports_comfy_kitchen_int8_attention(device) else "efficient"
     return mode
 
 

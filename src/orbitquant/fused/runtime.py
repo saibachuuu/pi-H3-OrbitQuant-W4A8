@@ -257,11 +257,12 @@ class FusedRuntime:
     ) -> torch.Tensor:
         """``[1, S, H, D]`` query, ``[1, S, Hkv, D]`` key/value -> ``[1, S, H, D]``."""
         if not supports_triton_int8_dot(query.device):
-            mode = (
-                self.attention_backend
-                if self.attention_backend in ("efficient", "triton_fp16", "sdpa")
-                else None
-            )
+            if self.attention_backend == "int8":
+                mode = "int8" if int8_allowed else "efficient"
+            elif self.attention_backend in ("efficient", "triton_fp16", "sdpa"):
+                mode = self.attention_backend
+            else:
+                mode = None
             return sm75_attention(query, key, value, sm_scale=sm_scale, mode=mode)
         if self.attention_backend == "triton_fp16":
             return sm75_attention(query, key, value, sm_scale=sm_scale, mode="triton_fp16")

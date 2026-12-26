@@ -286,7 +286,11 @@ class EngineState:
         audio_vae_path = Path(payload["audio_vae"]).resolve()
         audio_vae_cfg = Path(payload["audio_vae_config"]).resolve() if payload.get("audio_vae_config") else None
         audio_dtype_str = str(payload.get("audio_vae_dtype", "fp32"))
-        attention = payload.get("attention", "efficient")
+        attention = payload.get("attention", "auto")
+        if attention in (None, "", "auto"):
+            from orbitquant.kernels.sm75 import sm75_attention_mode
+
+            attention = sm75_attention_mode(self.device)
         dwd_ffn_chunk = int(payload.get("dwd_ffn_chunk", 4096))
         force_offload = bool(payload.get("force_offload", False))
         force_reload = bool(payload.get("force_reload", False))
@@ -305,7 +309,7 @@ class EngineState:
             self._update_progress(job_id, stage="unloading_previous")
             self._unload_internal()
 
-        if attention in ("efficient", "triton_fp16", "sdpa"):
+        if attention in ("int8", "efficient", "triton_fp16", "sdpa"):
             os.environ["ORBITQUANT_SM75_ATTN"] = attention
 
         total_vram = torch.cuda.get_device_properties(self.device).total_memory
@@ -461,8 +465,17 @@ class EngineState:
         os.environ["ORBITQUANT_H3_FFN_CHUNK"] = str(ffn_chunk)
         os.environ["ORBITQUANT_SM75_ATTN_HEAD_CHUNK"] = str(attn_head_chunk)
         os.environ["ORBITQUANT_SM75_GEMM_CHUNK"] = str(gemm_chunk)
-        if payload.get("attention") in ("efficient", "triton_fp16", "sdpa"):
-            os.environ["ORBITQUANT_SM75_ATTN"] = payload["attention"]
+        req_attn = payload.get("attention")
+        orig_attn_backends: list[tuple[Any, str]] = []
+        if req_attn in ("int8", "efficient", "triton_fp16", "sdpa"):
+            os.environ["ORBITQUANT_SM75_ATTN"] = req_attn
+            seen_rt = set()
+            for blk in self.transformer.transformer_blocks:
+                rt_obj = getattr(blk, "oq_runtime", None)
+                if rt_obj is not None and id(rt_obj) not in seen_rt:
+                    seen_rt.add(id(rt_obj))
+                    orig_attn_backends.append((rt_obj, rt_obj.attention_backend))
+                    rt_obj.attention_backend = req_attn
 
         self._update_progress(job_id, stage="loading_condition")
         cond = load_file(str(cond_path), device="cpu")
@@ -621,7 +634,9 @@ class EngineState:
                 out_size = out_path.stat().st_size
 
             dit_total = sum(timings["dit_steps"])
+            active_attn = req_attn or (self.model_meta["attention"] if self.model_meta else None)
             result = {
+                "attention": active_attn,
                 "width": width,
                 "height": height,
                 "frames": frames,
@@ -652,6 +667,8 @@ class EngineState:
                 )
             return result
         finally:
+            for rt_obj, prev_backend in orig_attn_backends:
+                rt_obj.attention_backend = prev_backend
             transformer.forward = orig_dit_forward
             if orig_dwd_forward is not None:
                 transformer.forward_dwd_head = orig_dwd_forward
@@ -835,7 +852,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-dir", type=Path, default=rt._REPO_ROOT / "outputs")
     ap.add_argument("--transformer", type=Path, default=None, help="Optional transformer path to autoload on startup")
     ap.add_argument("--audio-vae", type=Path, default=None, help="Optional audio VAE path to autoload on startup")
-    ap.add_argument("--attention", choices=("efficient", "triton_fp16", "sdpa"), default="efficient")
+    ap.add_argument("--attention", choices=("auto", "int8", "efficient", "triton_fp16", "sdpa"), default="auto")
     return ap
 
 

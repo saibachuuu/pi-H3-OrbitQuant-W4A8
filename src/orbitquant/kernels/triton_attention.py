@@ -30,7 +30,11 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from orbitquant.kernels.sm75 import sm75_attention_mode, supports_triton_int8_dot
+from orbitquant.kernels.sm75 import (
+    sm75_attention_mode,
+    supports_comfy_kitchen_int8_attention,
+    supports_triton_int8_dot,
+)
 from orbitquant.kernels.triton_cuda import _load_triton
 from orbitquant.kernels.triton_int8_gemm import autotune
 
@@ -332,8 +336,13 @@ def sm75_attention(
     sm_scale: float | None = None,
     mode: str | None = None,
 ) -> torch.Tensor:
-    """SM75 attention dispatcher: CUTLASS Memory-Efficient FP16 SDPA or SM75 Triton FP16."""
-    selected = sm75_attention_mode() if mode is None else mode
+    """SM75 attention dispatcher: native ``comfy_kitchen`` INT8 Tensor Core SDPA, CUTLASS
+    Memory-Efficient FP16 SDPA, or SM75 Triton FP16."""
+    selected = sm75_attention_mode(query.device) if mode is None else mode
+    if selected == "auto":
+        selected = sm75_attention_mode(query.device)
+    if selected == "int8" and not supports_comfy_kitchen_int8_attention(query.device):
+        selected = "efficient"
     seq, heads = query.shape[1], query.shape[2]
     kv_heads = key.shape[2]
     groups = heads // kv_heads
@@ -353,6 +362,15 @@ def sm75_attention(
                 mode=selected,
             )
         return out
+    if selected == "int8":
+        import comfy_kitchen
+
+        orig_dtype = query.dtype
+        q16 = (query if query.dtype == torch.float16 else query.to(torch.float16)).transpose(1, 2)
+        k16 = (key if key.dtype == torch.float16 else key.to(torch.float16)).transpose(1, 2)
+        v16 = (value if value.dtype == torch.float16 else value.to(torch.float16)).transpose(1, 2)
+        out = comfy_kitchen.int8_attention(q16, k16, v16, scale=sm_scale).transpose(1, 2)
+        return out if out.dtype == orig_dtype else out.to(orig_dtype)
     if selected == "triton_fp16":
         return fp16_attention_with_triton_sm75(query, key, value, sm_scale=sm_scale)
     orig_dtype = query.dtype

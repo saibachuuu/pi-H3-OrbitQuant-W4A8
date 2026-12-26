@@ -152,7 +152,9 @@ def probe_ops(seq: int, log_fp) -> None:
     q = torch.randn((1, seq, 56, 128), device=device, dtype=torch.float16)
     k = torch.randn((1, seq, 56, 128), device=device, dtype=torch.float16)
     v = torch.randn((1, seq, 56, 128), device=device, dtype=torch.float16)
-    attn_cases = [("efficient", 7), ("efficient", 14), ("efficient", 28), ("efficient", 56)]
+    attn_cases = [("efficient", 14), ("efficient", 56)]
+    if attn.supports_comfy_kitchen_int8_attention(device):
+        attn_cases = [("int8", 14), ("int8", 56)] + attn_cases
     if os.environ.get("ORBITQUANT_PROBE_TRITON_FP16", "").strip() in {"1", "true", "yes"}:
         attn_cases.append(("triton_fp16", 14))
     for mode, hc in attn_cases:
@@ -259,8 +261,10 @@ def probe_single_block(seqs: list[int], log_fp) -> None:
             parent[int(attr)] = oq
         else:
             setattr(parent, attr, oq)
+    from orbitquant.kernels.sm75 import sm75_attention_mode
     model.quantization_config = cfg
-    prepare_skeleton(model, {"family": "minimax_h3", "version": 1, "dense": "int8"}, attention="efficient", config=cfg)
+    blk_attn = sm75_attention_mode(device)
+    prepare_skeleton(model, {"family": "minimax_h3", "version": 1, "dense": "int8"}, attention=blk_attn, config=cfg)
     finalize(model)
     cast_bf16_module_to_fp16(model)
     model.to(device).eval()

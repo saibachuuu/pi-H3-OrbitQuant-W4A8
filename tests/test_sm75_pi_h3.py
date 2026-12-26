@@ -322,7 +322,7 @@ def test_sm75_int8_gemm_epilogues_match_fp32_reference(monkeypatch, rows):
 
 
 @_mark_cuda
-@_mark_parametrize("mode", ["efficient", "triton_fp16"])
+@_mark_parametrize("mode", ["int8", "efficient", "triton_fp16"])
 def test_sm75_attention_handles_large_values_and_matches_sdpa(monkeypatch, mode):
     monkeypatch.setenv("ORBITQUANT_FORCE_SM75", "1")
     monkeypatch.setenv("ORBITQUANT_SM75_ATTN", mode)
@@ -338,7 +338,8 @@ def test_sm75_attention_handles_large_values_and_matches_sdpa(monkeypatch, mode)
     out = attn.int8_attention_with_triton(q, k, v)
     assert out.dtype == torch.float16
     assert torch.isfinite(out).all()
-    assert ((out.float() - ref).norm() / ref.norm()).item() < 2e-3
+    tol = 3e-2 if (mode == "int8" and sm75.supports_comfy_kitchen_int8_attention(dev)) else 2e-3
+    assert ((out.float() - ref).norm() / ref.norm()).item() < tol
 
 
 def test_cast_bf16_module_to_fp16_preserves_quant_and_promotes_scales():
@@ -500,7 +501,7 @@ if __name__ == "__main__":
             print("  PASS", flush=True)
 
             print("[4/5] test_sm75_attention_handles_large_values_and_matches_sdpa ...", flush=True)
-            for m in ("efficient", "triton_fp16"):
+            for m in ("int8", "efficient", "triton_fp16"):
                 test_sm75_attention_handles_large_values_and_matches_sdpa(mp, m)
             print("  PASS", flush=True)
 
