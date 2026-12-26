@@ -28,6 +28,11 @@ import inspect
 
 import torch
 
+from orbitquant.kernels.sm75 import (
+    preferred_float_dtype,
+    sm75_gemm_chunk_rows,
+    supports_triton_int8_dot,
+)
 from orbitquant.kernels.triton_cuda import _load_triton
 
 triton, tl = _load_triton()
@@ -85,6 +90,273 @@ def _configs(block_n: int | None = None):
 @triton.jit
 def _bf16(x):
     return x.to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _round_low(x, USE_FP16: tl.constexpr):
+    if USE_FP16:
+        return x.to(tl.float16).to(tl.float32)
+    return x.to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _clamp_store(y, dst_ptr, mask, USE_FP16: tl.constexpr):
+    if USE_FP16:
+        y = tl.minimum(tl.maximum(y, -65504.0), 65504.0)
+    tl.store(dst_ptr, y.to(dst_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _int32_epilogue_paired_kernel(
+    acc_ptr,
+    out_ptr,
+    a_scale_ptr,
+    b_scale_ptr,
+    bias_ptr,
+    M,
+    N,
+    stride_am,
+    stride_om,
+    col_offset,
+    alpha,
+    HAS_BIAS: tl.constexpr,
+    SCALE_MODE: tl.constexpr,
+    EPILOGUE: tl.constexpr,
+    USE_FP16: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    HALF_CHUNK: tl.constexpr,
+):
+    """Fused INT32->scaled SwiGLU/SiTU epilogue for cuBLASLt INT8 GEMM on SM75."""
+    pid_m = tl.program_id(0)
+    pid_p = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_c = tl.arange(0, HALF_CHUNK)
+    mask_m = offs_m < M
+    g_cols = pid_p * (2 * HALF_CHUNK) + offs_c
+    u_cols = g_cols + HALF_CHUNK
+    mask_g = mask_m[:, None] & (g_cols[None, :] < N)
+    mask_u = mask_m[:, None] & (u_cols[None, :] < N)
+
+    acc_rows = offs_m[:, None].to(tl.int64) * stride_am
+    g_acc = tl.load(acc_ptr + acc_rows + g_cols[None, :], mask=mask_g, other=0).to(tl.float32)
+    u_acc = tl.load(acc_ptr + acc_rows + u_cols[None, :], mask=mask_u, other=0).to(tl.float32)
+
+    a_s = tl.load(a_scale_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+    bg_s = tl.load(b_scale_ptr + g_cols, mask=g_cols < N, other=0.0).to(tl.float32)
+    bu_s = tl.load(b_scale_ptr + u_cols, mask=u_cols < N, other=0.0).to(tl.float32)
+    if SCALE_MODE == 1:
+        g = g_acc * (a_s[:, None] * bg_s[None, :])
+        u = u_acc * (a_s[:, None] * bu_s[None, :])
+    else:
+        g = g_acc * a_s[:, None] * bg_s[None, :] * alpha
+        u = u_acc * a_s[:, None] * bu_s[None, :] * alpha
+    if HAS_BIAS:
+        g += tl.load(bias_ptr + g_cols, mask=g_cols < N, other=0.0).to(tl.float32)[None, :]
+        u += tl.load(bias_ptr + u_cols, mask=u_cols < N, other=0.0).to(tl.float32)[None, :]
+
+    if not USE_FP16:
+        g = _bf16(g)
+        u = _bf16(u)
+    if EPILOGUE == 1:
+        silu_g = libdevice.div_rn(g, 1.0 + libdevice.exp(-g))
+        h = (_bf16(silu_g) if not USE_FP16 else silu_g) * u
+    else:
+        soft = 4.0 * libdevice.tanh(g * 0.25)
+        sig = libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g))
+        cap = 25.0 * libdevice.tanh(libdevice.div_rn(u, 25.0))
+        if not USE_FP16:
+            soft = _bf16(soft)
+            cap = _bf16(cap)
+            h = _bf16(soft * sig) * cap
+        else:
+            h = soft * sig * cap
+
+    out_cols = col_offset + pid_p * HALF_CHUNK + offs_c
+    out_rows = offs_m[:, None].to(tl.int64) * stride_om
+    out_mask = mask_m[:, None] & (out_cols[None, :] < col_offset + N // 2)
+    _clamp_store(h, out_ptr + out_rows + out_cols[None, :], out_mask, USE_FP16)
+
+
+@triton.jit
+def _int32_epilogue_plain_kernel(
+    acc_ptr,
+    out_ptr,
+    a_scale_ptr,
+    b_scale_ptr,
+    bias_ptr,
+    res_ptr,
+    gate_ptr,
+    gate_index_ptr,
+    M,
+    N,
+    stride_am,
+    stride_om,
+    col_offset,
+    gate_stride,
+    alpha,
+    sig_from,
+    HAS_BIAS: tl.constexpr,
+    SCALE_MODE: tl.constexpr,
+    EPILOGUE: tl.constexpr,
+    GATE_INDEXED: tl.constexpr,
+    USE_FP16: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Fused INT32->scaled plain/residual-gate/activation epilogue for cuBLASLt INT8 on SM75."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+    mask = mask_m[:, None] & mask_n[None, :]
+
+    acc = tl.load(
+        acc_ptr + offs_m[:, None].to(tl.int64) * stride_am + offs_n[None, :], mask=mask, other=0
+    ).to(tl.float32)
+    a_s = tl.load(a_scale_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+    b_s = tl.load(b_scale_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+    if SCALE_MODE == 1:
+        y = acc * (a_s[:, None] * b_s[None, :])
+    else:
+        y = acc * a_s[:, None] * b_s[None, :] * alpha
+    if HAS_BIAS:
+        y += tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+
+    rows = offs_m[:, None].to(tl.int64) * stride_om
+    cols = (col_offset + offs_n)[None, :]
+    if EPILOGUE == 2:
+        if GATE_INDEXED:
+            gate_rows = tl.load(gate_index_ptr + offs_m, mask=mask_m, other=0).to(tl.int64)
+            gate = tl.load(
+                gate_ptr + gate_rows[:, None] * gate_stride + cols, mask=mask, other=0.0
+            ).to(tl.float32)
+        else:
+            gate = tl.load(gate_ptr + col_offset + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+            gate = gate[None, :]
+        res = tl.load(res_ptr + rows + cols, mask=mask, other=0.0).to(tl.float32)
+        out = res + (gate * y if USE_FP16 else _bf16(gate * _bf16(y)))
+        _clamp_store(out, out_ptr + rows + cols, mask, USE_FP16)
+    elif EPILOGUE == 3 or EPILOGUE == 4 or EPILOGUE == 6:
+        if not USE_FP16:
+            y = _bf16(y)
+        if EPILOGUE == 4:
+            inner = 0.7978845608028654 * (y + 0.044715 * y * y * y)
+            y = 0.5 * y * (1.0 + libdevice.tanh(inner))
+        elif EPILOGUE == 6:
+            y = 0.5 * y * (1.0 + libdevice.erf(y * 0.7071067811865476))
+        else:
+            sig = libdevice.div_rn(1.0, 1.0 + libdevice.exp(-y))
+            y = tl.where(offs_n[None, :] >= sig_from, sig, y)
+        _clamp_store(y, out_ptr + rows + cols, mask, USE_FP16)
+    else:
+        _clamp_store(y, out_ptr + rows + cols, mask, USE_FP16)
+
+
+def _int_mm_safe(a_chunk: torch.Tensor, b_t: torch.Tensor) -> torch.Tensor:
+    """Run cuBLASLt INT8 ``a_chunk @ b_t`` via ``torch._int_mm`` with padding for small M."""
+    cur_m, k = a_chunk.shape
+    n = b_t.shape[1]
+    if k % 8 == 0 and n % 8 == 0:
+        if cur_m > 16 and cur_m % 8 == 0:
+            return torch._int_mm(a_chunk, b_t)
+        pad_m = max(32, ((cur_m + 7) // 8) * 8)
+        padded = torch.zeros((pad_m, k), device=a_chunk.device, dtype=torch.int8)
+        padded[:cur_m].copy_(a_chunk)
+        return torch._int_mm(padded, b_t)[:cur_m]
+    # Defensive fallback for non-multiple-of-8 dimensions (not hit by MiniMax-H3).
+    return torch.matmul(a_chunk.to(torch.float32), b_t.to(torch.float32)).round().to(torch.int32)
+
+
+def _matmul_int8_scaled_sm75(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    *,
+    alpha: float,
+    bias: torch.Tensor | None,
+    out: torch.Tensor,
+    col_offset: int,
+    scale_mode: int,
+    epilogue: int,
+    residual: torch.Tensor | None,
+    gate: torch.Tensor | None,
+    gate_index: torch.Tensor | None,
+    sig_from: int,
+) -> torch.Tensor:
+    """SM75 (Turing) path: chunked cuBLASLt INT8 Tensor Core GEMM + fused Triton epilogue."""
+    rows, _ = a.shape
+    n = b.shape[0]
+    b_t = b.t()
+    use_fp16 = out.dtype == torch.float16
+    chunk_m = sm75_gemm_chunk_rows()
+    paired = epilogue in _PAIRED
+    block_m = 32
+    block_n = 128
+
+    for start in range(0, rows, chunk_m):
+        stop = min(start + chunk_m, rows)
+        cur_m = stop - start
+        acc = _int_mm_safe(a[start:stop], b_t)
+        out_slice = out[start:stop]
+        a_scale_slice = a_scale[start:stop]
+        if paired:
+            grid = (triton.cdiv(cur_m, block_m), n // (2 * SWIGLU_INTERLEAVE))
+            _int32_epilogue_paired_kernel[grid](
+                acc,
+                out_slice,
+                a_scale_slice,
+                b_scale,
+                bias if bias is not None else a_scale_slice,
+                cur_m,
+                n,
+                acc.stride(0),
+                out_slice.stride(0),
+                int(col_offset),
+                float(alpha),
+                HAS_BIAS=bias is not None,
+                SCALE_MODE=int(scale_mode),
+                EPILOGUE=int(epilogue),
+                USE_FP16=use_fp16,
+                BLOCK_M=block_m,
+                HALF_CHUNK=SWIGLU_INTERLEAVE,
+                num_warps=4,
+                num_stages=1,
+            )
+        else:
+            res_slice = residual[start:stop] if residual is not None else out_slice
+            gi_slice = gate_index[start:stop] if gate_index is not None else a_scale_slice
+            grid = (triton.cdiv(cur_m, block_m), triton.cdiv(n, block_n))
+            _int32_epilogue_plain_kernel[grid](
+                acc,
+                out_slice,
+                a_scale_slice,
+                b_scale,
+                bias if bias is not None else a_scale_slice,
+                res_slice,
+                gate if gate is not None else a_scale_slice,
+                gi_slice,
+                cur_m,
+                n,
+                acc.stride(0),
+                out_slice.stride(0),
+                int(col_offset),
+                gate.stride(0) if gate_index is not None else 0,
+                float(alpha),
+                int(sig_from),
+                HAS_BIAS=bias is not None,
+                SCALE_MODE=int(scale_mode),
+                EPILOGUE=int(epilogue),
+                GATE_INDEXED=gate_index is not None,
+                USE_FP16=use_fp16,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                num_warps=4,
+                num_stages=1,
+            )
+    return out
 
 
 @triton.jit
@@ -232,7 +504,7 @@ def matmul_int8_scaled_with_triton(
     bias: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     col_offset: int = 0,
-    output_dtype: torch.dtype = torch.bfloat16,
+    output_dtype: torch.dtype | None = None,
     scale_mode: int = 0,
     epilogue: int = EPILOGUE_PLAIN,
     residual: torch.Tensor | None = None,
@@ -259,6 +531,8 @@ def matmul_int8_scaled_with_triton(
     if epilogue == EPILOGUE_RESIDUAL_GATE and (residual is None or gate is None):
         raise ValueError("residual-gate epilogue needs residual and gate")
     out_cols = n // 2 if epilogue in _PAIRED else n
+    if output_dtype is None:
+        output_dtype = preferred_float_dtype(a.device)
     if out is None:
         out = torch.empty((rows, out_cols), device=a.device, dtype=output_dtype)
     if rows == 0:
@@ -272,13 +546,30 @@ def matmul_int8_scaled_with_triton(
         raise ValueError("residual must share the output layout")
     a_scale = a_scale.to(torch.float32).contiguous()
     b_scale = b_scale.to(torch.float32).contiguous()
+    if gate_index is not None and gate.stride(-1) != 1:
+        gate = gate.contiguous()
+    if not supports_triton_int8_dot(a.device):
+        return _matmul_int8_scaled_sm75(
+            a,
+            b,
+            a_scale,
+            b_scale,
+            alpha=alpha,
+            bias=bias,
+            out=out,
+            col_offset=col_offset,
+            scale_mode=scale_mode,
+            epilogue=epilogue,
+            residual=residual,
+            gate=gate,
+            gate_index=gate_index,
+            sig_from=sig_from,
+        )
     kernel = _int8_scaled_gemm_swiglu if epilogue in _PAIRED else _int8_scaled_gemm
 
     def grid(meta):
         return (triton.cdiv(rows, meta["BLOCK_M"]) * triton.cdiv(n, meta["BLOCK_N"]),)
 
-    if gate_index is not None and gate.stride(-1) != 1:
-        gate = gate.contiguous()
     kernel[grid](
         a,
         b,

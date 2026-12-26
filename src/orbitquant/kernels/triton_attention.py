@@ -26,7 +26,10 @@ from __future__ import annotations
 import math
 
 import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from orbitquant.kernels.sm75 import sm75_attention_mode, supports_triton_int8_dot
 from orbitquant.kernels.triton_cuda import _load_triton
 from orbitquant.kernels.triton_int8_gemm import autotune
 
@@ -178,6 +181,167 @@ def _scaled_fp16_values(v):
     return (v / scales[:, None].to(v.dtype)).to(torch.float16), scales
 
 
+@triton.jit
+def _fp16_attention_sm75_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    v_scale_ptr,
+    o_ptr,
+    seq,
+    seq_kv,
+    stride_qr,
+    stride_qh,
+    stride_kr,
+    stride_kh,
+    stride_vr,
+    stride_vh,
+    stride_or,
+    stride_oh,
+    qk_scale,
+    GROUPS: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """SM75-safe FP16 Tensor Core FlashAttention within Turing's 64 KiB shared-memory budget."""
+    start_m = tl.program_id(0)
+    head = tl.program_id(1)
+    kv_head = head // GROUPS
+    offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, D)
+    q_rows = offs_m[:, None].to(tl.int64) * stride_qr + head * stride_qh
+    q = tl.load(q_ptr + q_rows + offs_d[None, :], mask=offs_m[:, None] < seq, other=0.0).to(
+        tl.float16
+    )
+    k_ptrs = k_ptr + offs_n[None, :].to(tl.int64) * stride_kr + kv_head * stride_kh + offs_d[:, None]
+    v_ptrs = v_ptr + offs_n[:, None].to(tl.int64) * stride_vr + kv_head * stride_vh + offs_d[None, :]
+
+    m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
+    l_i = tl.zeros([BLOCK_M], tl.float32)
+    acc = tl.zeros([BLOCK_M, D], tl.float32)
+    full = seq_kv // BLOCK_N
+    for _ in range(0, full):
+        k = tl.load(k_ptrs).to(tl.float16)
+        qk = tl.dot(q, k, out_dtype=tl.float32) * qk_scale
+        m_new = tl.maximum(m_i, tl.max(qk, 1))
+        p = tl.math.exp2(qk - m_new[:, None])
+        alpha = tl.math.exp2(m_i - m_new)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None]
+        v = tl.load(v_ptrs)
+        acc += tl.dot(p.to(tl.float16), v, out_dtype=tl.float32)
+        m_i = m_new
+        k_ptrs += BLOCK_N * stride_kr
+        v_ptrs += BLOCK_N * stride_vr
+    rem = seq_kv - full * BLOCK_N
+    if rem > 0:
+        n_mask = offs_n < rem
+        k = tl.load(k_ptrs, mask=n_mask[None, :], other=0.0).to(tl.float16)
+        qk = tl.dot(q, k, out_dtype=tl.float32) * qk_scale
+        qk = tl.where(n_mask[None, :], qk, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(qk, 1))
+        p = tl.math.exp2(qk - m_new[:, None])
+        alpha = tl.math.exp2(m_i - m_new)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None]
+        v = tl.load(v_ptrs, mask=n_mask[:, None], other=0.0)
+        acc += tl.dot(p.to(tl.float16), v, out_dtype=tl.float32)
+        m_i = m_new
+
+    out = acc / l_i[:, None] * tl.load(v_scale_ptr + kv_head)
+    o_rows = offs_m[:, None].to(tl.int64) * stride_or + head * stride_oh
+    tl.store(
+        o_ptr + o_rows + offs_d[None, :],
+        out.to(o_ptr.dtype.element_ty),
+        mask=offs_m[:, None] < seq,
+    )
+
+
+def fp16_attention_with_triton_sm75(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    sm_scale: float | None = None,
+) -> torch.Tensor:
+    """SM75 FP16 Tensor Core attention with per-head power-of-two V scaling against FP16 overflow."""
+    if query.dim() != 4 or query.shape[0] != 1:
+        raise ValueError("expected [1, tokens, heads, head_dim] tensors")
+    q, k, v = query[0], key[0], value[0]
+    seq, heads, dim = q.shape
+    seq_kv, kv_heads = k.shape[0], k.shape[1]
+    if heads % kv_heads:
+        raise ValueError(f"{heads} query heads are not a multiple of {kv_heads} kv heads")
+    if dim & (dim - 1) or q.stride(-1) != 1 or k.stride(-1) != 1 or v.stride(-1) != 1:
+        raise ValueError("head_dim must be a power of two and contiguous")
+    if sm_scale is None:
+        sm_scale = 1.0 / math.sqrt(dim)
+    v16, v_scales = _scaled_fp16_values(v)
+    out = torch.empty((1, seq, heads, dim), device=q.device, dtype=query.dtype)
+    block_m = 64
+    block_n = 32 if dim >= 128 else 64
+    _fp16_attention_sm75_kernel[(triton.cdiv(seq, block_m), heads)](
+        q,
+        k,
+        v16,
+        v_scales,
+        out[0],
+        seq,
+        seq_kv,
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        v16.stride(0),
+        v16.stride(1),
+        out[0].stride(0),
+        out[0].stride(1),
+        float(sm_scale * LOG2E),
+        GROUPS=heads // kv_heads,
+        D=dim,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        num_warps=4,
+        num_stages=1,
+    )
+    return out
+
+
+def sm75_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    sm_scale: float | None = None,
+    mode: str | None = None,
+) -> torch.Tensor:
+    """SM75 attention dispatcher: CUTLASS Memory-Efficient FP16 SDPA or SM75 Triton FP16."""
+    selected = sm75_attention_mode() if mode is None else mode
+    if selected == "triton_fp16":
+        return fp16_attention_with_triton_sm75(query, key, value, sm_scale=sm_scale)
+    orig_dtype = query.dtype
+    v16, v_scales = _scaled_fp16_values(value[0])
+    q16 = query.to(torch.float16).transpose(1, 2)
+    k16 = key.to(torch.float16).transpose(1, 2)
+    v16_t = v16.unsqueeze(0).transpose(1, 2)
+    kwargs = dict(scale=sm_scale, enable_gqa=query.shape[2] != key.shape[2])
+    if selected == "efficient":
+        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+            out = F.scaled_dot_product_attention(q16, k16, v16_t, **kwargs)
+    else:
+        out = F.scaled_dot_product_attention(q16, k16, v16_t, **kwargs)
+    out = out.transpose(1, 2)
+    if bool((v_scales > 1.0).any()):
+        repeat = query.shape[2] // key.shape[2]
+        scale_h = v_scales.repeat_interleave(repeat) if repeat > 1 else v_scales
+        out = (out.float() * scale_h[None, None, :, None]).to(orig_dtype)
+    elif out.dtype != orig_dtype:
+        out = out.to(orig_dtype)
+    return out
+
+
 def _query_block(dim: int) -> int:
     # The FP32 accumulator is BLOCK_M x D: wide heads take shorter query tiles.
     return BLOCK_Q if dim <= 128 else 64
@@ -219,6 +383,8 @@ def int8_attention_with_triton(
     two gives the unpadded result in its leading channels when ``sm_scale`` is the unpadded one."""
     if query.dim() != 4 or query.shape[0] != 1:
         raise ValueError("expected [1, tokens, heads, head_dim] tensors")
+    if not supports_triton_int8_dot(query.device):
+        return sm75_attention(query, key, value, sm_scale=sm_scale)
     q, k, v = query[0], key[0], value[0]
     seq, heads, dim = q.shape
     seq_kv, kv_heads = k.shape[0], k.shape[1]
